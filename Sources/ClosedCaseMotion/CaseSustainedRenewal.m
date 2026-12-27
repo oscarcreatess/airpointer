@@ -761,8 +761,9 @@ static NSArray *sensorStatus(ConsoleReader *reader,double now) {
 // then the scoped Abandon of a held MTIC asset, whose acknowledgement can take
 // seconds. STOP is sent for each sensor whose start was attempted, even if
 // that start write was partial, so no subscription is left running.
-static void stopSensorsThenRelease(NSOutputStream *output,CaseSnapshot *transfer,BOOL accelAttempted,BOOL gyroAttempted,BOOL *accelStopped,BOOL *gyroStopped) {
+static void stopSensorsThenRelease(NSOutputStream *output,CaseSnapshot *transfer,BOOL activityAttempted,BOOL accelAttempted,BOOL gyroAttempted,BOOL *accelStopped,BOOL *gyroStopped) {
     *accelStopped=NO;*gyroStopped=NO;
+    if(activityAttempted) sendPacket(output,sensorSetting(14,0),"known activitySTOP");
     if(accelAttempted || gyroAttempted) {
         *accelStopped=sendPacket(output,sensorSetting(11,0),"known accelSTOP");
         *gyroStopped=sendPacket(output,sensorSetting(12,0),"known gyroSTOP");
@@ -818,7 +819,7 @@ static int runPointerSession(CBL2CAPChannel *channel, NSURL *directory) {
     if(setup) setup=sendPacket(output,packet(notifications,sizeof(notifications)),"known notifications");
     if(setup) receiveUntilAnswered(reader,input,.5,7,2);
     step("session setup answered");
-    BOOL sensorsStarted=NO,accelStarted=NO,gyroStarted=NO,accelAttempted=NO,gyroAttempted=NO,queryPending=NO,stopped=NO,discoverySent=NO,baselineVerified=NO,motionInputVerified=NO;NSUInteger processed=0,responses=0,queries=0,rootStartupQueries=0,rootUnanswered=0;
+    BOOL sensorsStarted=NO,accelStarted=NO,gyroStarted=NO,accelAttempted=NO,gyroAttempted=NO,activityAttempted=NO,queryPending=NO,stopped=NO,discoverySent=NO,baselineVerified=NO,motionInputVerified=NO;NSUInteger processed=0,responses=0,queries=0,rootStartupQueries=0,rootUnanswered=0;
     CaseSnapshot *transfer=CaseSnapshot.new;transfer.output=output;transfer.targetBound=YES;double nextQuery=0,lastRootQueryAt=0;
     int exitCode=HelperExitOK;NSString *reason=@"deadline";
     NSURL *leaseURL=[directory.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"app-lease.txt"];
@@ -827,6 +828,9 @@ static int runPointerSession(CBL2CAPChannel *channel, NSURL *directory) {
     else if(!reader.controls) {exitCode=HelperExitNoSessionReply;reason=@"AACP channel opened but nothing answered the session setup";}
     else if(!sessionLeaseFresh(leaseURL,NSProcessInfo.processInfo.systemUptime)) {stopped=YES;exitCode=HelperExitLeaseExpired;reason=@"app session lease expired before sensors started";}
     else {
+        // Firmware 9B47 gates the raw accel/gyro streams behind the ACTIVITY
+        // (service 14) sensor: starting it first is what makes 11/12 answer.
+        activityAttempted=YES;sendPacket(output,sensorSetting(14,5000),"known activity");pump(.2);
         accelAttempted=YES;accelStarted=sendPacket(output,sensorSetting(11,5000),"known accel");pump(.2);
         gyroAttempted=YES;gyroStarted=sendPacket(output,sensorSetting(12,5000),"known gyro");
         sensorsStarted=accelStarted && gyroStarted;
@@ -922,7 +926,7 @@ static int runPointerSession(CBL2CAPChannel *channel, NSURL *directory) {
     // 1. Sensor STOP, then (2) the scoped Abandon of this exact live offered
     // asset. Abandon can consume the case's staged analytics; see beginCleanup.
     BOOL accelStopped=NO,gyroStopped=NO;
-    stopSensorsThenRelease(output,transfer,accelAttempted,gyroAttempted,&accelStopped,&gyroStopped);
+    stopSensorsThenRelease(output,transfer,activityAttempted,accelAttempted,gyroAttempted,&accelStopped,&gyroStopped);
     // On a channel the link already ended a STOP cannot be delivered; the
     // dropped link stays the reported cause (the log line below still shows it).
     if((accelAttempted || gyroAttempted) && (!accelStopped || !gyroStopped) && !streamEnded(input) && !streamEnded(output)) [transfer fail:HelperExitSensorStopFailed reason:@"sensor STOP write failed"];
@@ -1199,18 +1203,18 @@ static void hardeningChecks(void) {
     held.offer=testOffer(7,35);held.offerMetadata=mticOffer(held.offer);[held tick:NSProcessInfo.processInfo.systemUptime];
     check(held.accepted,@"offline held asset accepted for the cleanup-order check");
     NSUInteger mark=wireLength(held.output);BOOL accelStop=NO,gyroStop=NO;
-    stopSensorsThenRelease(held.output,held,YES,YES,&accelStop,&gyroStop);
+    stopSensorsThenRelease(held.output,held,NO,YES,YES,&accelStop,&gyroStop);
     NSArray<NSValue *> *frames=wireFramesSince(held.output,mark);WireFrame f0=frameAt(frames,0),f1=frameAt(frames,1),f2=frameAt(frames,2);
     check(accelStop && gyroStop && frames.count==3 && f0.sensor && f0.service==11 && f0.interval==0 && f1.sensor && f1.service==12 && f1.interval==0,@"cleanup sends accel and gyro STOP first");
     check(f2.uarp && f2.rootType==0x1b && f2.childType==9 && held.cleanupWriteComplete && [held.pending isEqual:@"abandon_ack"],@"scoped Abandon follows the sensor STOPs");
     uint8_t abandoned[]={0,7,0,3};[held handleMessage:testChild(0xf,600,packet(abandoned,4))];
     check(held.cleanupAck && !held.error,@"release acknowledgement completes the cleanup");
     CaseSnapshot *partialStart=testSession();mark=wireLength(partialStart.output);
-    stopSensorsThenRelease(partialStart.output,partialStart,YES,NO,&accelStop,&gyroStop);frames=wireFramesSince(partialStart.output,mark);
+    stopSensorsThenRelease(partialStart.output,partialStart,NO,YES,NO,&accelStop,&gyroStop);frames=wireFramesSince(partialStart.output,mark);
     check(frames.count==2 && frameAt(frames,0).service==11 && frameAt(frames,1).service==12 && partialStart.cleanupStarted && !partialStart.cleanupWriteComplete,@"a partial sensor start still stops both sensors; no asset means no Abandon");
     CaseSnapshot *assetOnly=testSession();[assetOnly.announced addObject:@1];assetOnly.caseActive=YES;assetOnly.caseModelVerified=YES;assetOnly.caseRouteDrained=YES;
     assetOnly.offer=testOffer(9,35);assetOnly.offerMetadata=mticOffer(assetOnly.offer);[assetOnly tick:NSProcessInfo.processInfo.systemUptime];mark=wireLength(assetOnly.output);
-    stopSensorsThenRelease(assetOnly.output,assetOnly,NO,NO,&accelStop,&gyroStop);frames=wireFramesSince(assetOnly.output,mark);
+    stopSensorsThenRelease(assetOnly.output,assetOnly,NO,NO,NO,&accelStop,&gyroStop);frames=wireFramesSince(assetOnly.output,mark);
     check(frames.count==1 && frameAt(frames,0).childType==9 && !accelStop && !gyroStop,@"sensors that were never started get no STOP; the held asset is still released");
     sensorSequencePath=@"/nonexistent-closed-case-folder/sequence.txt";
     check(![sensorSetting(11,5000) isEqualToData:sensorSetting(11,5000)],@"a sequence file that can't be written never repeats a number");
